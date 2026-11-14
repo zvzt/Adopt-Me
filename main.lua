@@ -1355,15 +1355,13 @@ local function manageLures()
         if not alive or not running then return end
         local active = lureMap()[typ]
         if active then
-            local remaining = lureSecondsLeft(active)
-            local ready = active.finished == true or (remaining ~= nil
-                and remaining <= 0 and active.lure_start_timestamp ~= nil)
+            local ready = active.finished == true
             if ready and actionAllowed(typ, "claim", CONFIG.CLAIM_RETRY) then
                 local rewardName = describeReward(active.reward)
                 log("LURE", "AUTO CLAIM | " .. typ .. " | " .. rewardName
                     .. " | server finished=" .. tostring(active.finished))
                 local ok = safe("LURE/ClaimLure", function()
-                    LureNet.ClaimLure:fire_server(typ)
+                    LureNet.ClaimLure:invoke_server_async(typ)
                 end)
                 if not ok then return end
                 local claimed = false
