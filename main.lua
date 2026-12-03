@@ -267,6 +267,8 @@ local subs = {}
 local warnings = {}
 local placed = {}
 local batchBusy = false
+local batchTask, batchDeadline
+local capTask, capDeadline
 local activeFarmAction = nil
 local batchCooldownUntil = 0
 local batchFailures = 0
@@ -278,7 +280,7 @@ local nextId = 0
 local lastRefill = 0
 local lastEquipAttempt = 0
 local equipFailCount = 0
-local lastToolInventoryChange = 0
+local lastBottleSnapshot = -math.huge
 local lastLocalTeleportAt = -math.huge
 local equipInProgress = false
 local lastBoreScan = 0
@@ -615,7 +617,8 @@ end
 
 local function refill()
     if not running then return false end
-    if #forks() > 0 then return true end
+    local before = #forks()
+    if before >= 5 then return true end
     if not interior() then return false end
     local target = pile()
     if not target then
@@ -623,10 +626,11 @@ local function refill()
         return false
     end
     local pilePosition = target:GetPivot().Position
-    for attempt = 1, 3 do
-        if not alive or not running then return false end
+    for attempt = 1, (before > 0 and 1 or 3) do
+        if not alive or not running or mode ~= "FARM" or navigating then return false end
         if not tpExactNear(pilePosition, 1.5) then return false end
         task.wait(CONFIG.REFILL_DELAY + (attempt - 1) * 0.18)
+        if not alive or not running or mode ~= "FARM" or navigating or not root() then return false end
         local distance = rangeTo(pilePosition)
         local ok, response = safe("REFILL/TakeBottle", function()
             return Net.TakeBottle:invoke_server_async()
@@ -638,6 +642,7 @@ local function refill()
             return true
         end
         local reason = type(response) == "table" and response.reason or tostring(response)
+        if before > 0 then return false end
         if reason == "too_far" and attempt < 3 then
             task.wait(0.2)
         else
@@ -690,8 +695,13 @@ end
 
 local function equippedForkUnique()
     for _, item in ipairs(ClientToolManager.get_equipped_by_category("toys") or {}) do
-        if item.kind == K.FORKED_BOTTLE_KIND then
-            return tostring(item.unique)
+        if item.kind == K.FORKED_BOTTLE_KIND and item.unique then
+            local unique = tostring(item.unique)
+            if not placed[unique] then
+                for _, entry in ipairs(forks()) do
+                    if entry.unique == unique then return unique end
+                end
+            end
         end
     end
     return nil
@@ -704,15 +714,8 @@ local function equip(entry)
         return true
     end
     local now = os.clock()
-    if now - lastToolInventoryChange < 0.75 or now - lastEquipAttempt < 0.8 then
-        return false
-    end
-    if capBusy or #capQueue > 0 then return false end
-    for _, warning in ipairs(warnings) do
-        if warning.due - now < 0.8 and warning.due > now - 0.4 then
-            return false
-        end
-    end
+    if now - lastEquipAttempt < 0.8 or not root() then return false end
+    if mode ~= "FARM" or navigating or capBusy or #capQueue > 0 then return false end
     local unique = tostring(entry.unique)
     if placed[unique] then return false end
     local inventory = ClientData.get("inventory")
@@ -732,10 +735,22 @@ local function equip(entry)
     equipInProgress = true
     lastEquipAttempt = now
     local ok, success, detail = safe("EQUIP/ToolAPI", function()
+        for _, item in ipairs(ClientToolManager.get_equipped_by_category("toys") or {}) do
+            if item.kind == K.CAPTURED_LIGHTNING_KIND
+                or (item.kind == K.FORKED_BOTTLE_KIND and tostring(item.unique) ~= unique) then
+                ClientToolManager.unequip(item)
+            end
+        end
+        if not alive or not running or mode ~= "FARM" or navigating or not root() then return false end
         return ClientToolManager.equip(fresh)
     end)
+    if ok then
+        local deadline = os.clock() + 0.9
+        while alive and running and mode == "FARM" and not equippedForkUnique()
+            and os.clock() < deadline do task.wait(0.1) end
+    end
     equipInProgress = false
-    if ok and (success or equippedForkUnique()) then
+    if ok and equippedForkUnique() then
         equipFailCount = 0
         log("EQUIP", "Equipped fork=" .. unique)
         return true
@@ -783,6 +798,7 @@ local function placeFork(entry, pos, warning)
                 state = "forked",
                 warningId = warning and warning.id or 0,
                 strikeCenter = warning and warning.position or pos,
+                placedAt = os.clock(),
             }
             return true
         end
@@ -846,9 +862,10 @@ end
 local function pullUnchargedOldBottles(warning)
     for unique, entry in pairs(placed) do
         if not alive or not running or mode ~= "FARM" or not inLightning() then return end
-        if entry.warningId ~= warning.id and entry.state ~= "charged" then
+        if entry.warningId ~= warning.id and entry.state ~= "charged"
+            and os.clock() - (entry.placedAt or 0) > 12 then
             if entry.position and typeof(entry.position) == "Vector3" then
-                tpExactNear(entry.position, 2)
+                if not tpExactNear(entry.position, 2) then return end
                 task.wait(CONFIG.CAP_SETTLE)
             end
             local ok, response = safe("BATCH/PickupOld", function()
@@ -904,14 +921,18 @@ local function readPlacedSnapshot()
                         state = bottle.state or "forked",
                         warningId = 0,
                         strikeCenter = bottle.position,
+                        placedAt = os.clock(),
                     }
                 end
             end
         end
     end
     for unique in pairs(placed) do
-        if not seen[unique] then placed[unique] = nil end
+        if not seen[unique] and os.clock() - (placed[unique].placedAt or 0) > 2 then
+            placed[unique] = nil
+        end
     end
+    lastBottleSnapshot = os.clock()
     return positions
 end
 
@@ -945,7 +966,8 @@ local function batchCandidate(center, obstacles, spacing, radius, ignored)
 end
 
 local function batchPrepare(warning)
-    if not alive or not running or mode ~= "FARM" or not inLightning() then return end
+    if not alive or not running or mode ~= "FARM" or not inLightning()
+        or warning.due <= os.clock() then return end
     if not tpCenter(warning.position) then return end
     task.wait(0.12)
     local obstacles = readPlacedSnapshot()
@@ -968,12 +990,17 @@ local function batchPrepare(warning)
     for slot = 1, maxPlaced do
         if not alive or not running or mode ~= "FARM" or not inLightning()
             or warning.due - os.clock() < 1.8 then break end
-        local entry = forks()[1]
-        if not entry then break end
+        local held = equippedForkUnique()
+        local entry
+        for _, candidate in ipairs(forks()) do
+            if candidate.unique ~= held then entry = candidate break end
+        end
+        if not entry or #capQueue > 0 then break end
         local skipped = {}
         local successful = false
         for attempt = 1, 3 do
-            if warning.due - os.clock() < 1.8 then break end
+            if warning.due - os.clock() < 1.8 or #capQueue > 0
+                or not alive or not running or mode ~= "FARM" then break end
             local point = batchCandidate(warning.position, obstacles, spacing, radius, skipped)
             if not point then break end
             local good, reason = placeFork(entry, point, warning)
@@ -1004,7 +1031,8 @@ local function batchPrepare(warning)
         if warning.due - os.clock() < 2.1 then break end
         task.wait(CONFIG.BATCH_DELAY)
     end
-    if heldCatch then
+    if heldCatch and alive and running and mode == "FARM"
+        and warning.due > os.clock() and #capQueue == 0 then
         local remaining = forks()
         if #remaining > 0 then
             for _ = 1, 2 do
@@ -1017,13 +1045,17 @@ local function batchPrepare(warning)
     if placedCount > 0 then
         log("BATCH", "Placed " .. placedCount .. " bottle(s) near strike")
     end
-    tpCenter(warning.position)
+    if alive and running and mode == "FARM" and not navigating
+        and warning.due > os.clock() and #capQueue == 0 then
+        tpCenter(warning.position)
+    end
 end
 
 local function aimAtStrike()
-    if not running or mode ~= "FARM" or not inLightning() or batchBusy or capBusy or navigating or busy then return end
+    if not running or mode ~= "FARM" or not inLightning() or batchBusy or capBusy
+        or navigating or busy or #capQueue > 0 then return end
     local first = findNextWarning()
-    if not first or not interior() then return end
+    if not first or first.due <= os.clock() or not interior() or #forks() == 0 then return end
     local r = root()
     if not r then return end
     if currentWarningId ~= first.id or not nearXZ(r.Position, first.position, 5) then
@@ -1033,16 +1065,13 @@ local function aimAtStrike()
     if not first.batchStarted and not batchBusy then
         first.batchStarted = true
         batchBusy = true
-        task.spawn(function()
+        batchDeadline = os.clock() + 15
+        batchTask = task.spawn(function()
             safe("BATCH/PREPARE", function()
                 batchPrepare(first)
             end)
             batchBusy = false
         end)
-    elseif not batchBusy and K.get("HELD_BOTTLE_CATCH") ~= false then
-        if not equippedForkUnique() and #forks() > 0 then
-            equip(forks()[1])
-        end
     end
 end
 
@@ -1101,19 +1130,21 @@ local function capOne(unique)
 end
 
 local function drainCapQueue()
-    if capBusy then return end
+    if capBusy or batchBusy or busy or navigating or mode ~= "FARM"
+        or not root() or #capQueue == 0 then return end
     capBusy = true
-    task.spawn(function()
-        while alive and running and #capQueue > 0 do
+    capTask = task.spawn(function()
+        while alive and running and mode == "FARM" and not navigating and root()
+            and #capQueue > 0 do
             local unique = table.remove(capQueue, 1)
-            capQueued[unique] = nil
+            capDeadline = os.clock() + 12
             safe("CAP/PROCESS", function()
                 capOne(unique)
             end)
+            capQueued[unique] = nil
             task.wait(CONFIG.CAP_DELAY)
         end
         capBusy = false
-        if alive and running and #capQueue > 0 then drainCapQueue() end
     end)
 end
 
@@ -1477,8 +1508,8 @@ local function waitForFarmActions()
         and os.clock() < untilTime do
         task.wait(0.12)
     end
-    if busy then
-        log("WARN", "TRAVEL | Waiting for bottle trade/refill to finish")
+    if busy or batchBusy or capBusy then
+        log("WARN", "TRAVEL | Waiting for bottle operations to finish")
         return false
     end
     return true
@@ -1595,7 +1626,6 @@ addConnection(ClientData.register_callback("lures_2023_lure_manager", function(c
 end))
 addConnection(ClientData.register_callback("inventory", function(changedPlayer)
     if alive and changedPlayer == Player then
-        lastToolInventoryChange = os.clock()
         if running then lureNeedsCheck = true end
     end
 end))
@@ -1631,48 +1661,40 @@ end))
 
 addConnection(Net.BottleStateChanged:on_client_event(function(data)
     if not alive or not running or not data or not data.unique then return end
-    local entry = placed[data.unique]
+    local unique = tostring(data.unique)
+    local entry = placed[unique]
     if not entry then return end
     if data.state == "charged" then
         entry.state = "charged"
-        if not capQueued[data.unique] then
-            capQueued[data.unique] = true
-            table.insert(capQueue, data.unique)
-            drainCapQueue()
+        if not capQueued[unique] then
+            capQueued[unique] = true
+            table.insert(capQueue, unique)
         end
     elseif data.state == "forked" then
         entry.state = "forked"
-        task.spawn(function()
-            if mode ~= "FARM" or not inLightning() then return end
-            task.wait(0.2)
-            local ok, response = safe("RECOVER/PickupPlacedBottle", function()
-                return Net.PickupPlacedBottle:invoke_server_async({unique = data.unique})
-            end)
-            if ok and response and response.ok then
-                placed[data.unique] = nil
-                log("RECOVER", "Reclaimed expired empty bottle")
-            end
-        end)
+        entry.placedAt = 0
     end
 end))
 
 addConnection(Net.BottleHopped:on_client_event(function(data)
-    if data and data.unique and placed[data.unique] and data.position then
-        placed[data.unique].position = data.position
+    if data and data.unique and placed[tostring(data.unique)] and data.position then
+        placed[tostring(data.unique)].position = data.position
     end
 end))
 
 addConnection(Net.BottleCaught:on_client_event(function(data)
-    if data and data.unique then placed[data.unique] = nil end
+    if data and data.unique then placed[tostring(data.unique)] = nil end
 end))
 addConnection(Net.BottleRemoved:on_client_event(function(data)
-    if data and data.unique then placed[data.unique] = nil end
+    if data and data.unique then placed[tostring(data.unique)] = nil end
 end))
 
 local setLowGraphics
 local function stop()
     if not alive then return end
     alive = false
+    if batchBusy and batchTask then pcall(task.cancel, batchTask) end
+    if capBusy and capTask then pcall(task.cancel, capTask) end
     local active = activeFarmAction
     if active and active.thread then pcall(task.cancel, active.thread) end
     activeFarmAction = nil
@@ -2156,6 +2178,12 @@ safe("GUI", function()
             end
             activeFarmAction = nil
             busy = false
+            if batchBusy and batchTask then pcall(task.cancel, batchTask) end
+            if capBusy and capTask then pcall(task.cancel, capTask) end
+            batchBusy, capBusy, equipInProgress = false, false, false
+            table.clear(capQueue)
+            table.clear(capQueued)
+            lastBottleSnapshot = -math.huge
             lastStatus = "Paused"
         else
             mode = "TRAVEL"
@@ -2269,6 +2297,8 @@ local function monitorFarmAction()
         if action.thread then pcall(task.cancel, action.thread) end
         activeFarmAction = nil
         busy = false
+        equipInProgress = false
+        lastBottleSnapshot = -math.huge
         if action.name == "TRADE" then
             tradeCooldownUntil = math.max(tradeCooldownUntil, os.clock() + 60)
         else
@@ -2284,6 +2314,20 @@ local function runMainWorker()
         safe("MAIN LOOP", function()
             monitorFarmAction()
             local now = os.clock()
+            if batchBusy and batchDeadline and now >= batchDeadline then
+                if batchTask then pcall(task.cancel, batchTask) end
+                batchBusy, equipInProgress = false, false
+                lastBottleSnapshot = -math.huge
+                log("WARN", "WATCHDOG | Batch timed out; resyncing bottles")
+            end
+            if capBusy and capDeadline and now >= capDeadline then
+                if capTask then pcall(task.cancel, capTask) end
+                capBusy = false
+                table.clear(capQueue)
+                table.clear(capQueued)
+                lastBottleSnapshot = -math.huge
+                log("WARN", "WATCHDOG | Cap timed out; resyncing bottles")
+            end
             pollTradeRequest()
             if not running then return end
             if now - lastCount >= 1.5 then
@@ -2297,12 +2341,37 @@ local function runMainWorker()
                 safe("MAIN/COOKIE UNEQUIP", unequipCookie)
             end
             if mode ~= "FARM" or navigating or not inLightning() or not interior() then return end
-            if busy then return end
-            if not batchBusy and #capQueue == 0 and not capBusy
-                and next(placed) == nil and #forks() == 0
-                and now - lastRefill > 1.5 then
+            if busy or batchBusy or capBusy then return end
+            for unique, entry in pairs(placed) do
+                if entry.state == "charged" and not capQueued[unique] then
+                    capQueued[unique] = true
+                    table.insert(capQueue, unique)
+                end
+            end
+            if #capQueue > 0 then drainCapQueue() return end
+            local available = forks()
+            local first = findNextWarning()
+            if now - lastBottleSnapshot >= 8 and (not first or #available == 0) then
+                lastBottleSnapshot = now
+                beginFarmAction("SYNC", function()
+                    if readPlacedSnapshot() and not findNextWarning() then
+                        pullUnchargedOldBottles({id = -1})
+                    end
+                end, 15)
+                return
+            end
+            if next(placed) == nil and #available < 5
+                and (#available == 0 or not first)
+                and now - lastRefill > (#available == 0 and 1.5 or 15) then
                 lastRefill = now
                 beginFarmAction("REFILL", refill, 25)
+                return
+            end
+            if K.get("HELD_BOTTLE_CATCH") ~= false and #available > 0
+                and not equippedForkUnique() and now - lastEquipAttempt >= 0.8
+                and (not first or first.batchStarted or #available == 1) then
+                beginFarmAction("EQUIP", function() equip(available[1]) end, 8)
+                return
             end
             if CONFIG.AUTO_TRADE and not busy and not tradeRequest
                 and os.clock() >= tradeCooldownUntil
@@ -2380,6 +2449,7 @@ task.spawn(function()
                     cachedBore = nil
                 end
                 lastDestination = destination or ""
+                lastBottleSnapshot = -math.huge
                 lastSafePivot = nil
                 table.clear(warnings)
                 currentWarningId = nil
