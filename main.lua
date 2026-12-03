@@ -475,12 +475,20 @@ local function interior()
 end
 
 local function character()
-    return Player.Character
+    local char = Player.Character
+    if InteriorsM.entering or not char or not char:IsDescendantOf(workspace) then return nil end
+    return char
 end
 
 local function root()
     local char = character()
-    return char and char:FindFirstChild("HumanoidRootPart")
+    if not char then return nil end
+    local part = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if not part or not part:IsA("BasePart") or not head or not head:IsA("BasePart")
+        or not humanoid or humanoid.Health <= 0 then return nil end
+    return part
 end
 
 local function currentDestination()
@@ -566,11 +574,9 @@ end
 
 local function tpCenter(pos, height)
     local r = root()
-    if not r then
-        log("ERROR", "TELEPORT | No HumanoidRootPart (respawning?)")
-        return false
-    end
+    if not r then return false end
     local y = floorAt(pos) + (height or CONFIG.TP_HEIGHT)
+    if root() ~= r then return false end
     r.CFrame = CFrame.new(pos.X, y, pos.Z)
     lastLocalTeleportAt = os.clock()
     r.AssemblyLinearVelocity = Vector3.zero
@@ -581,10 +587,7 @@ end
 local function tpExactNear(targetPosition, yOffset)
     local c = character()
     local r = root()
-    if not c or not r then
-        log("ERROR", "TELEPORT | Character/root missing")
-        return false
-    end
+    if not c or not r or r.Parent ~= c then return false end
     local desired = targetPosition + Vector3.new(0, yOffset or 2, 0)
     c:PivotTo(CFrame.new(desired))
     lastLocalTeleportAt = os.clock()
@@ -1442,6 +1445,7 @@ local function findTrapModel()
 end
 
 local function atTrap()
+    if not root() then return false end
     local destination = homeDestination()
     if not destination or currentDestination() ~= destination then return false end
     local model = findTrapModel()
@@ -1481,14 +1485,14 @@ local function waitForFarmActions()
 end
 
 local function visitTrap()
-    if not running then return false end
+    if not running or not root() then return false end
     if atTrap() then return true end
     local destination = homeDestination()
     if not destination then
         log("ERROR", "TRAVEL/HOME | Own house plot unavailable; retrying")
         return false
     end
-    if not waitForFarmActions() then return false end
+    if not waitForFarmActions() or not root() then return false end
     lastSafePivot = nil
     local model = findTrapModel()
     if currentDestination() == destination and model then
@@ -1513,7 +1517,7 @@ local function visitTrap()
         end
         if currentDestination() == destination then
             local spawned = findTrapModel()
-            if spawned then
+            if spawned and root() then
                 tpExactNear(spawned:GetPivot().Position + Vector3.new(4, 0, 0), 2)
             end
         end
@@ -1524,7 +1528,7 @@ local function visitTrap()
 end
 
 local function visitLightning()
-    if not running then return false end
+    if not running or not root() then return false end
     if inLightning() and interior() then return true end
     if InteriorsM.entering then return false end
     lastSafePivot = nil
@@ -1537,7 +1541,7 @@ local function visitLightning()
     end
     local deadline = os.clock() + CONFIG.NAV_CONFIRM_TIMEOUT
     while alive and running and not navigationPermissionBlocked and os.clock() < deadline do
-        if inLightning() and interior() then
+        if inLightning() and interior() and root() then
             log("TRAVEL", "Lightning farming resumed")
             return true
         end
@@ -1575,6 +1579,13 @@ end
 local function addConnection(conn)
     table.insert(subs, conn)
 end
+
+addConnection(Player.CharacterRemoving:Connect(function()
+    lastSafePivot = nil
+end))
+addConnection(Player.CharacterAdded:Connect(function()
+    lastSafePivot = nil
+end))
 
 addConnection(ClientData.register_callback("lures_2023_lure_manager", function(changedPlayer)
     if alive and running and changedPlayer == Player then
@@ -1687,9 +1698,22 @@ env.AdoptMeEventAutofarmStop = stop
 
 safe("GAME-ERROR-CAPTURE", function()
     local LogService = game:GetService("LogService")
+    local headWarningRecorded = false
     addConnection(LogService.MessageOut:Connect(function(message, messageType)
-        if not alive or messageType ~= Enum.MessageType.MessageError then return end
+        if not alive then return end
         local first = tostring(message):match("^[^\r\n]*") or ""
+        if messageType == Enum.MessageType.MessageWarning then
+            if CONFIG.ERROR_LOGGING and not headWarningRecorded
+                and first:find("[HeadRotator] Failed to get head target position", 1, true) then
+                headWarningRecorded = true
+                log("WARN", "GAME/HEADROTATOR | characterReady=" .. tostring(root() ~= nil)
+                    .. "; entering=" .. tostring(InteriorsM.entering)
+                    .. "; navigating=" .. tostring(navigating)
+                    .. "; mode=" .. tostring(mode))
+            end
+            return
+        end
+        if messageType ~= Enum.MessageType.MessageError then return end
         if first:find("Cannot require a non-RobloxScript module from a RobloxScript", 1, true)
             and (navigating or InteriorsM.entering) then
             if not navigationPermissionBlocked then
@@ -1812,7 +1836,10 @@ if CONFIG.ANTI_FLING or CONFIG.ANTI_VOID then
         if now < nextPhysicsCheck then return end
         nextPhysicsCheck = now + 0.25
         local r = root()
-        if not r then return end
+        if not r or navigating or mode ~= "FARM" then
+            lastSafePivot = nil
+            return
+        end
         if CONFIG.ANTI_FLING then
             if r.AssemblyLinearVelocity.Magnitude > 170 then
                 r.AssemblyLinearVelocity = Vector3.zero
@@ -2263,6 +2290,7 @@ local function runMainWorker()
                 refreshCounts()
                 lastCount = now
             end
+            if not root() then return end
             if now - lastCookieCheck >= 9 and not navigating
                 and not lureBusy and not busy and not batchBusy and not capBusy then
                 lastCookieCheck = now
@@ -2310,6 +2338,8 @@ task.spawn(function()
                 or " | Trade pending") or ""
             if navigationPermissionBlocked and not inLightning() then
                 currentState = "Enter Lightning portal manually (travel unavailable)"
+            elseif not root() then
+                currentState = "Waiting for character / interior to load"
             elseif inLightning() and not interior() then
                 currentState = "Waiting for Lightning scene"
             elseif mode == "FARM" and os.clock() - lastWarningPulse > 30 then
@@ -2350,9 +2380,11 @@ task.spawn(function()
                     cachedBore = nil
                 end
                 lastDestination = destination or ""
+                lastSafePivot = nil
                 table.clear(warnings)
                 currentWarningId = nil
             end
+            if not root() then return end
             if needsTrapVisit() and (not navigationPermissionBlocked or atTrap()) then
                 setFarmMode("TRAP")
                 if not atTrap() then
