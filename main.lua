@@ -822,7 +822,7 @@ end
 local function findNextWarning()
     local now = os.clock()
     for i = #warnings, 1, -1 do
-        if warnings[i].due < now - 0.5 then
+        if warnings[i].due <= now then
             table.remove(warnings, i)
         end
     end
@@ -1141,6 +1141,11 @@ local function drainCapQueue()
             safe("CAP/PROCESS", function()
                 capOne(unique)
             end)
+            local remaining = placed[unique]
+            if remaining and remaining.state == "charged" then
+                remaining.nextCapAttempt = os.clock() + 3
+                lastBottleSnapshot = -math.huge
+            end
             capQueued[unique] = nil
             task.wait(CONFIG.CAP_DELAY)
         end
@@ -1504,7 +1509,7 @@ end
 
 local function waitForFarmActions()
     local untilTime = os.clock() + 9
-    while alive and running and (busy or batchBusy or capBusy or #capQueue > 0)
+    while alive and running and (busy or batchBusy or capBusy)
         and os.clock() < untilTime do
         task.wait(0.12)
     end
@@ -1654,6 +1659,7 @@ addConnection(Net.Strike:on_client_event(function(data)
         end
     end
     if best then
+        warnings[best].due = 0
         table.remove(warnings, best)
         currentWarningId = nil
     end
@@ -1666,7 +1672,7 @@ addConnection(Net.BottleStateChanged:on_client_event(function(data)
     if not entry then return end
     if data.state == "charged" then
         entry.state = "charged"
-        if not capQueued[unique] then
+        if not capQueued[unique] and os.clock() >= (entry.nextCapAttempt or 0) then
             capQueued[unique] = true
             table.insert(capQueue, unique)
         end
@@ -2301,7 +2307,7 @@ local function monitorFarmAction()
         lastBottleSnapshot = -math.huge
         if action.name == "TRADE" then
             tradeCooldownUntil = math.max(tradeCooldownUntil, os.clock() + 60)
-        else
+        elseif action.name == "REFILL" then
             lastRefill = os.clock() + 15
         end
     end
@@ -2343,7 +2349,8 @@ local function runMainWorker()
             if mode ~= "FARM" or navigating or not inLightning() or not interior() then return end
             if busy or batchBusy or capBusy then return end
             for unique, entry in pairs(placed) do
-                if entry.state == "charged" and not capQueued[unique] then
+                if entry.state == "charged" and not capQueued[unique]
+                    and now >= (entry.nextCapAttempt or 0) then
                     capQueued[unique] = true
                     table.insert(capQueue, unique)
                 end
@@ -2377,7 +2384,7 @@ local function runMainWorker()
                 and os.clock() >= tradeCooldownUntil
                 and #caught() >= (tonumber(K.get("COOKIE_BAIT_COST")) or 3)
                 and now - lastTrade >= CONFIG.TRADE_RETRY
-                and not batchBusy and #capQueue == 0 and not capBusy and not imminent() then
+                and not batchBusy and #capQueue == 0 and not capBusy and not first then
                 lastTrade = now
                 beginFarmAction("TRADE", buyAllCookies, 75)
             end
@@ -2456,6 +2463,7 @@ task.spawn(function()
             end
             if not root() then return end
             if needsTrapVisit() and (not navigationPermissionBlocked or atTrap()) then
+                if mode == "FARM" and (busy or batchBusy or capBusy or #capQueue > 0) then return end
                 setFarmMode("TRAP")
                 if not atTrap() then
                     if not navigating and now >= nextHomeAttempt then
